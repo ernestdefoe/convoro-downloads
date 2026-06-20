@@ -14,9 +14,7 @@
     { "key": "downloads.manage", "label": "Manage downloads & categories", "category": "Downloads", "baseline": false }
   ],
   "nav": { "label": "Downloads", "href": "/downloads", "auth": false },
-  "settings": [
-    { "key": "max_upload_mb", "label": "Max upload size (MB)", "type": "number", "default": 128, "help": "Largest file a manager can upload. GitHub/link downloads have no size limit." }
-  ],
+  "admin_url": "/downloads/manage",
   "icon": "icon.svg",
   "premium": false,
   "price": 0

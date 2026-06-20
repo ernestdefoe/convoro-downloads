@@ -177,7 +177,37 @@ class Extension extends ServiceProvider
 
                 return response()->json(['ok' => true]);
             });
+
+            Route::post('/api/ext/dl/settings', function (Request $request) {
+                abort_unless(self::canManage(), 403);
+                $mb = max(1, min(2048, (int) $request->input('max_upload_mb', 128)));
+                \App\Support\Settings::set(ExtensionManager::settingKey('convoro-downloads', 'max_upload_mb'), $mb);
+
+                return response()->json(['ok' => true, 'max_upload_mb' => $mb]);
+            });
         });
+    }
+
+    /** A file-type glyph for a download. */
+    private static function iconFor(DlDownload $d): string
+    {
+        if ($d->type === 'link') {
+            return '🔗';
+        }
+        $ext = strtolower(pathinfo($d->file_name ?? $d->file_path ?? '', PATHINFO_EXTENSION));
+
+        return match (true) {
+            in_array($ext, ['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2'], true) => '📦',
+            in_array($ext, ['exe', 'msi', 'bin'], true) => '⚙️',
+            in_array($ext, ['dmg', 'pkg'], true) => '🍎',
+            $ext === 'apk' => '🤖',
+            in_array($ext, ['deb', 'rpm'], true) => '🐧',
+            $ext === 'pdf' => '📄',
+            in_array($ext, ['mp3', 'wav'], true) => '🎵',
+            in_array($ext, ['iso', 'img'], true) => '💿',
+            in_array($ext, ['epub', 'txt'], true) => '📑',
+            default => '📁',
+        };
     }
 
     /** Resolve a "source": owner/repo → latest GitHub release asset; a URL → itself. */
@@ -244,49 +274,91 @@ class Extension extends ServiceProvider
     {
         $e = fn ($v) => self::e($v);
         $cats = DlCategory::orderBy('position')->orderBy('name')->get();
-        $downloads = DlDownload::orderByDesc('created_at')->get()->groupBy('category_id');
+        $grouped = DlDownload::orderByDesc('download_count')->orderByDesc('created_at')->get()->groupBy('category_id');
         $total = DlDownload::count();
+        $totalDl = (int) DlDownload::sum('download_count');
         $manage = self::canManage()
-            ? '<a class="dl-btn dl-ok" href="/downloads/manage">Manage downloads</a>' : '';
+            ? '<a class="dl-btn dl-ok" href="/downloads/manage">⚙ Manage</a>' : '';
 
         $card = function (DlDownload $d) use ($e) {
-            $meta = $d->version ? 'v'.$e(ltrim($d->version, 'vV')) : ($d->sizeLabel() ? $e($d->sizeLabel()) : '');
-            $sub = trim(($meta ? $meta.' · ' : '').number_format($d->download_count).' downloads', ' ·');
+            $chips = '';
+            if ($d->version) {
+                $chips .= '<span class="dl-chip">v'.$e(ltrim($d->version, 'vV')).'</span>';
+            }
+            if ($d->type === 'file' && $d->sizeLabel()) {
+                $chips .= '<span class="dl-chip">'.$e($d->sizeLabel()).'</span>';
+            }
+            if ($d->type === 'link') {
+                $chips .= '<span class="dl-chip dl-chip-link">External</span>';
+            }
+            $hay = $e(Str::lower($d->title.' '.$d->version.' '.$d->repo));
 
-            return '<a class="dl-card" href="/downloads/'.$e($d->slug).'">'
-                .'<div class="dl-card-ico">'.($d->type === 'file' ? '📦' : '🔗').'</div>'
-                .'<div class="dl-card-meta"><div class="dl-card-title">'.$e($d->title).'</div>'
-                .'<div class="dl-card-sub">'.$sub.'</div></div></a>';
+            return '<a class="dl-card" href="/downloads/'.$e($d->slug).'" data-hay="'.$hay.'">'
+                .'<div class="dl-ico">'.self::iconFor($d).'</div>'
+                .'<div class="dl-card-body"><div class="dl-card-title">'.$e($d->title).'</div>'
+                .'<div class="dl-card-chips">'.($chips ?: '<span class="dl-chip">Download</span>').'</div></div>'
+                .'<div class="dl-card-dl"><div class="dl-dl-n">'.number_format($d->download_count).'</div><div class="dl-dl-l">downloads</div></div>'
+                .'</a>';
         };
 
         $sections = '';
+        $render = function ($title, $count, $desc, $items) use ($e) {
+            return '<section class="dl-sec"><div class="dl-sec-head"><h2 class="dl-h2">'.$e($title)
+                .'</h2><span class="dl-count">'.$count.'</span></div>'
+                .($desc ? '<p class="dl-muted dl-sec-desc">'.$e($desc).'</p>' : '')
+                .'<div class="dl-grid">'.$items.'</div></section>';
+        };
         foreach ($cats as $cat) {
-            $items = ($downloads[$cat->id] ?? collect())->map($card)->implode('');
-            $sections .= '<section class="dl-sec"><h2 class="dl-h2">'.$e($cat->name).'</h2>'
-                .($cat->description ? '<p class="dl-muted">'.$e($cat->description).'</p>' : '')
-                .'<div class="dl-grid">'.($items ?: '<p class="dl-muted">Nothing here yet.</p>').'</div></section>';
+            $items = ($grouped[$cat->id] ?? collect());
+            if ($items->isEmpty()) {
+                continue;
+            }
+            $sections .= $render($cat->name, $items->count(), $cat->description, $items->map($card)->implode(''));
         }
-        // Uncategorised
-        $loose = ($downloads[null] ?? ($downloads[''] ?? collect()))->map($card)->implode('');
-        if ($loose !== '') {
-            $sections .= '<section class="dl-sec"><h2 class="dl-h2">Other</h2><div class="dl-grid">'.$loose.'</div></section>';
+        $loose = ($grouped[null] ?? collect());
+        if ($loose->isNotEmpty()) {
+            $sections .= $render('Other', $loose->count(), null, $loose->map($card)->implode(''));
         }
         if ($sections === '') {
-            $sections = '<div class="dl-blank"><div class="dl-blank-ico">📂</div><p class="dl-muted">No downloads yet.</p></div>';
+            $sections = '<div class="dl-blank"><div class="dl-blank-ico">📂</div><div class="dl-blank-t">No downloads yet</div>'
+                .'<p class="dl-muted">'.(self::canManage() ? 'Add your first from the Manage page.' : 'Check back soon.').'</p></div>';
         }
+        $search = $total > 4
+            ? '<div class="dl-tools"><span class="dl-search-ico">🔍</span><input id="dl-search" class="dl-search" type="search" placeholder="Search downloads…" autocomplete="off"></div>'
+            : '';
 
         $body = <<<HTML
         <div class="dl-wrap">
           <div class="dl-hero">
-            <div><div class="dl-eyebrow">📥 Downloads</div><h1 class="dl-title">Downloads</h1>
-            <div class="dl-muted">{$total} file(s) available.</div></div>
+            <div class="dl-hero-text">
+              <div class="dl-eyebrow">📥 Downloads</div>
+              <h1 class="dl-title">Downloads</h1>
+              <div class="dl-hero-sub">{$total} file(s) · {$totalDl} downloads</div>
+            </div>
             <div class="dl-actions">{$manage}</div>
           </div>
-          {$sections}
+          {$search}
+          <div id="dl-results">{$sections}</div>
+          <p class="dl-muted dl-empty" id="dl-empty" style="display:none;text-align:center;padding:40px">Nothing matches your search.</p>
         </div>
         HTML;
 
-        return ExtPage::render('Downloads', $body, self::css());
+        $js = <<<'JS'
+        var s = document.getElementById('dl-search');
+        if (s) {
+          var cards = Array.prototype.slice.call(document.querySelectorAll('.dl-card'));
+          s.addEventListener('input', function () {
+            var q = s.value.trim().toLowerCase(); var shown = 0;
+            cards.forEach(function (c) { var hit = !q || (c.getAttribute('data-hay') || '').indexOf(q) >= 0; c.style.display = hit ? '' : 'none'; if (hit) shown++; });
+            document.querySelectorAll('.dl-sec').forEach(function (sec) {
+              var any = sec.querySelector('.dl-card:not([style*="display: none"])'); sec.style.display = (q && !any) ? 'none' : '';
+            });
+            document.getElementById('dl-empty').style.display = shown ? 'none' : '';
+          });
+        }
+        JS;
+
+        return ExtPage::render('Downloads', $body, self::css(), $js);
     }
 
     private static function detailPage(DlDownload $d)
@@ -311,16 +383,35 @@ class Extension extends ServiceProvider
         $manage = self::canManage()
             ? '<button class="dl-btn dl-del" data-del="'.$d->id.'">Delete</button>' : '';
 
+        $tags = '';
+        if ($d->version) {
+            $tags .= '<span class="dl-chip">v'.$e(ltrim($d->version, 'vV')).'</span>';
+        }
+        if ($d->type === 'file' && $d->sizeLabel()) {
+            $tags .= '<span class="dl-chip">'.$e($d->sizeLabel()).'</span>';
+        }
+        if ($cat) {
+            $tags .= '<span class="dl-chip">'.$e($cat->name).'</span>';
+        }
+        $icon = self::iconFor($d);
+
         $body = <<<HTML
         <div class="dl-detail">
           <div class="dl-crumb">{$crumb}</div>
-          <h1 class="dl-d-title">{$e($d->title)}</h1>
-          {$desc}
-          <dl class="dl-info">{$rows}</dl>
+          <div class="dl-d-head">
+            <div class="dl-ico dl-ico-lg">{$icon}</div>
+            <div class="dl-d-headmeta">
+              <h1 class="dl-d-title">{$e($d->title)}</h1>
+              <div class="dl-card-chips">{$tags}</div>
+            </div>
+          </div>
           <div class="dl-getrow">
-            <a class="dl-btn dl-ok dl-get" href="/downloads/{$e($d->slug)}/get">⬇ {$btn}</a>
+            <a class="dl-btn dl-ok dl-get" href="/downloads/{$e($d->slug)}/get">⬇&nbsp; {$btn}</a>
+            <span class="dl-muted dl-getcount">{$d->download_count} downloads</span>
             {$manage}
           </div>
+          {$desc}
+          <dl class="dl-info">{$rows}</dl>
         </div>
         HTML;
 
@@ -340,51 +431,74 @@ class Extension extends ServiceProvider
     private static function managePage()
     {
         $e = fn ($v) => self::e($v);
+        $embedded = (bool) request()->boolean('embed');
         $cats = DlCategory::orderBy('position')->orderBy('name')->get();
+        $counts = DlDownload::selectRaw('category_id, count(*) c')->groupBy('category_id')->pluck('c', 'category_id');
+        $maxMb = (int) ExtensionManager::setting('convoro-downloads', 'max_upload_mb', 128);
+
         $catOptions = '<option value="">— No category —</option>'
             .$cats->map(fn ($c) => '<option value="'.$c->id.'">'.$e($c->name).'</option>')->implode('');
-        $catList = $cats->map(fn ($c) => '<div class="dl-srow" data-cat="'.$c->id.'"><span>'.$e($c->name).'</span>'
-            .'<button class="dl-x" data-delcat="'.$c->id.'">×</button></div>')->implode('') ?: '<p class="dl-muted">No categories yet.</p>';
+        $catList = $cats->map(fn ($c) => '<div class="dl-srow"><span class="dl-srow-name">📁 '.$e($c->name)
+            .' <span class="dl-count dl-count-sm">'.((int) ($counts[$c->id] ?? 0)).'</span></span>'
+            .'<button class="dl-x" data-delcat="'.$c->id.'" title="Delete category">×</button></div>')->implode('')
+            ?: '<p class="dl-muted">No categories yet — add one below.</p>';
 
         $downloads = DlDownload::orderByDesc('created_at')->get()->map(fn ($d) => '<div class="dl-srow">'
-            .'<span>'.($d->type === 'file' ? '📦' : '🔗').' '.$e($d->title).' <span class="dl-muted">'.number_format($d->download_count).' dl</span></span>'
-            .'<button class="dl-x" data-deldl="'.$d->id.'">×</button></div>')->implode('') ?: '<p class="dl-muted">No downloads yet.</p>';
+            .'<span class="dl-srow-name">'.self::iconFor($d).' <a href="/downloads/'.$e($d->slug).'">'.$e($d->title).'</a>'
+            .' <span class="dl-muted">'.number_format($d->download_count).' dl</span></span>'
+            .'<button class="dl-x" data-deldl="'.$d->id.'" title="Delete download">×</button></div>')->implode('')
+            ?: '<p class="dl-muted">No downloads yet.</p>';
+
+        $heading = $embedded ? '' : '<h1 class="dl-title dl-m-title">Manage downloads</h1>';
 
         $body = <<<HTML
         <div class="dl-manage">
-          <h1 class="dl-title">Manage downloads</h1>
+          {$heading}
 
-          <section class="dl-sec">
+          <section class="dl-sec dl-panel">
+            <h2 class="dl-h2">Categories</h2>
+            <p class="dl-muted dl-sec-desc">Group your downloads. Deleting a category leaves its downloads uncategorised.</p>
+            <div id="dl-cats" class="dl-rows">{$catList}</div>
+            <form id="dl-catform" class="dl-catform">
+              <input name="name" placeholder="New category name" required>
+              <button type="submit" class="dl-btn dl-ok">+ Add category</button>
+            </form>
+          </section>
+
+          <section class="dl-sec dl-panel">
             <h2 class="dl-h2">Add a download</h2>
-            <form id="dl-form" class="dl-form">
-              <label class="dl-l">Title<input name="title" required></label>
-              <label class="dl-l">Category<select name="category_id">{$catOptions}</select></label>
-              <label class="dl-l">Description<textarea name="description" rows="3"></textarea></label>
-              <label class="dl-l">Version (optional)<input name="version" placeholder="e.g. 1.2.0"></label>
+            <form id="dl-form">
+              <label class="dl-l">Title<input name="title" required placeholder="What is it?"></label>
+              <div class="dl-grid2">
+                <label class="dl-l">Category<select name="category_id">{$catOptions}</select></label>
+                <label class="dl-l">Version (optional)<input name="version" placeholder="e.g. 1.2.0"></label>
+              </div>
+              <label class="dl-l">Description<textarea name="description" rows="3" placeholder="What's in it, changelog, notes…"></textarea></label>
               <div class="dl-source">
-                <div class="dl-tabs"><button type="button" class="dl-tab on" data-tab="link">GitHub / link</button><button type="button" class="dl-tab" data-tab="file">Upload a file</button></div>
-                <div class="dl-pane" data-pane="link"><label class="dl-l">GitHub repo or URL<input name="source" placeholder="owner/repo or https://…"></label></div>
+                <div class="dl-tabs"><button type="button" class="dl-tab on" data-tab="link">🔗 GitHub / link</button><button type="button" class="dl-tab" data-tab="file">⬆ Upload a file</button></div>
+                <div class="dl-pane" data-pane="link"><label class="dl-l">GitHub repo or URL<input name="source" placeholder="owner/repo  ·  or  ·  https://…"></label>
+                  <p class="dl-hint">Paste <b>owner/repo</b> to track its latest GitHub release, or any direct download URL.</p></div>
                 <div class="dl-pane" data-pane="file" style="display:none">
-                  <input type="file" id="dl-file" class="dl-file">
-                  <div id="dl-file-status" class="dl-muted"></div>
+                  <label class="dl-drop" for="dl-file"><span class="dl-drop-ico">⬆</span><span id="dl-file-status">Choose a file to upload (max {$maxMb} MB)</span></label>
+                  <input type="file" id="dl-file" class="dl-file" hidden>
                 </div>
               </div>
               <div class="dl-cf-foot"><button type="submit" class="dl-btn dl-ok">Add download</button><span id="dl-msg" class="dl-muted"></span></div>
             </form>
           </section>
 
-          <section class="dl-sec">
-            <h2 class="dl-h2">Categories</h2>
-            <div id="dl-cats">{$catList}</div>
-            <form id="dl-catform" class="dl-catform">
-              <input name="name" placeholder="New category name" required>
-              <button type="submit" class="dl-btn">Add category</button>
-            </form>
+          <section class="dl-sec dl-panel">
+            <h2 class="dl-h2">All downloads</h2>
+            <div id="dl-list" class="dl-rows">{$downloads}</div>
           </section>
 
-          <section class="dl-sec">
-            <h2 class="dl-h2">All downloads</h2>
-            <div id="dl-list">{$downloads}</div>
+          <section class="dl-sec dl-panel">
+            <h2 class="dl-h2">Settings</h2>
+            <form id="dl-setform" class="dl-catform">
+              <label class="dl-l dl-l-inline">Max upload size (MB)<input name="max_upload_mb" type="number" min="1" max="2048" value="{$maxMb}"></label>
+              <button type="submit" class="dl-btn">Save</button>
+              <span id="dl-set-msg" class="dl-muted"></span>
+            </form>
           </section>
         </div>
         HTML;
@@ -453,6 +567,17 @@ class Extension extends ServiceProvider
           fetch('/api/ext/dl/downloads/' + b.getAttribute('data-deldl') + '/delete', { method: 'POST', headers: H, credentials: 'same-origin' })
             .then(function (r) { if (r.ok) location.reload(); });
         });
+
+        var setForm = document.getElementById('dl-setform');
+        setForm && setForm.addEventListener('submit', function (ev) {
+          ev.preventDefault();
+          var msg = document.getElementById('dl-set-msg'); msg.textContent = 'Saving…';
+          var mb = setForm.querySelector('[name="max_upload_mb"]').value;
+          fetch('/api/ext/dl/settings', { method: 'POST', headers: H, credentials: 'same-origin', body: JSON.stringify({ max_upload_mb: mb }) })
+            .then(function (r) { return r.json(); })
+            .then(function () { msg.textContent = '✓ Saved'; })
+            .catch(function () { msg.textContent = 'Could not save.'; });
+        });
         JS;
 
         return ExtPage::render('Manage downloads', $body, self::css(), $js);
@@ -462,53 +587,90 @@ class Extension extends ServiceProvider
     private static function css(): string
     {
         return <<<CSS
-        .dl-wrap,.dl-detail,.dl-manage{max-width:900px;margin:0 auto;padding:24px 16px 48px}
-        .dl-hero{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;padding:24px 26px;margin-bottom:20px;
-          border-radius:20px;border:1px solid rgb(var(--c-border));
-          background:radial-gradient(120% 140% at 0% 0%,rgba(91,91,214,.16),transparent 55%),rgb(var(--c-surface))}
-        .dl-eyebrow{font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:rgb(var(--c-primary));margin-bottom:6px}
-        .dl-title{font-size:30px;font-weight:800;letter-spacing:-.02em;margin:0;color:rgb(var(--c-text))}
+        .dl-wrap,.dl-detail,.dl-manage{max-width:920px;margin:0 auto;padding:24px 16px 56px}
+        .ext-embed .dl-wrap,.ext-embed .dl-detail,.ext-embed .dl-manage{padding:0}
         .dl-muted{color:rgb(var(--c-muted));font-size:14px}
-        .dl-sec{margin-bottom:26px}
-        .dl-h2{font-size:17px;font-weight:700;margin:0 0 12px;color:rgb(var(--c-text))}
-        .dl-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
-        .dl-card{display:flex;align-items:center;gap:14px;padding:14px 16px;border:1px solid rgb(var(--c-border));
-          border-radius:14px;background:rgb(var(--c-surface));text-decoration:none;transition:transform .15s,border-color .15s,box-shadow .15s}
-        .dl-card:hover{transform:translateY(-3px);border-color:rgb(var(--c-primary));box-shadow:0 12px 28px -16px rgba(0,0,0,.4)}
-        .dl-card-ico{font-size:24px;flex-shrink:0}
-        .dl-card-title{font-weight:700;color:rgb(var(--c-text))}
-        .dl-card-sub{font-size:12px;color:rgb(var(--c-muted));margin-top:2px}
-        .dl-btn{display:inline-flex;align-items:center;gap:6px;font:inherit;font-size:14px;font-weight:600;padding:9px 16px;border-radius:999px;
-          border:1px solid rgb(var(--c-border));background:rgb(var(--c-surface));color:rgb(var(--c-text));cursor:pointer;text-decoration:none}
-        .dl-ok{background:rgb(var(--c-primary));border-color:rgb(var(--c-primary));color:#fff}
-        .dl-del:hover,.dl-x:hover{border-color:#dc2626;color:#dc2626}
+        .dl-hero{position:relative;display:flex;align-items:flex-end;justify-content:space-between;gap:16px;padding:26px 28px;margin-bottom:22px;
+          border-radius:22px;overflow:hidden;border:1px solid rgb(var(--c-border));
+          background:radial-gradient(130% 150% at 0% 0%,rgba(91,91,214,.18),transparent 55%),
+            radial-gradient(120% 150% at 100% 0%,rgba(168,85,247,.13),transparent 50%),rgb(var(--c-surface))}
+        .dl-eyebrow{font-size:12px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:rgb(var(--c-primary));margin-bottom:6px}
+        .dl-title{font-size:32px;font-weight:800;letter-spacing:-.02em;margin:0;color:rgb(var(--c-text))}
+        .dl-hero-sub{margin-top:6px;font-size:14px;color:rgb(var(--c-muted))}
         .dl-actions{flex-shrink:0}
-        .dl-blank{text-align:center;padding:56px 16px}.dl-blank-ico{font-size:46px;opacity:.5;margin-bottom:8px}
-        .dl-crumb{margin-bottom:10px}.dl-back{color:rgb(var(--c-primary));text-decoration:none;font-size:14px;font-weight:600}
-        .dl-d-title{font-size:28px;font-weight:800;margin:0 0 12px;color:rgb(var(--c-text))}
-        .dl-desc{color:rgb(var(--c-text-2));line-height:1.7;margin-bottom:20px}
-        .dl-info{margin:0 0 20px;border:1px solid rgb(var(--c-border));border-radius:12px;overflow:hidden}
+        .dl-tools{display:flex;align-items:center;gap:10px;margin-bottom:20px;padding:0 16px;border-radius:999px;
+          border:1px solid rgb(var(--c-border));background:rgb(var(--c-surface))}
+        .dl-search-ico{opacity:.6;font-size:14px}
+        .dl-search{flex:1;border:none;background:none;padding:11px 0;font:inherit;font-size:14px;color:rgb(var(--c-text));outline:none}
+        .dl-sec{margin-bottom:28px}
+        .dl-sec-head{display:flex;align-items:center;gap:10px;margin-bottom:13px}
+        .dl-h2{font-size:17px;font-weight:700;margin:0;color:rgb(var(--c-text))}
+        .dl-count{font-size:12px;font-weight:700;color:rgb(var(--c-muted));background:rgb(var(--c-surface-2));border-radius:999px;padding:2px 9px}
+        .dl-count-sm{padding:1px 7px}
+        .dl-sec-desc{margin:0 0 12px}
+        .dl-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
+        .dl-card{display:flex;align-items:center;gap:14px;padding:15px 16px;border:1px solid rgb(var(--c-border));
+          border-radius:16px;background:rgb(var(--c-surface));text-decoration:none;transition:transform .16s ease,border-color .16s ease,box-shadow .16s ease}
+        .dl-card:hover{transform:translateY(-3px);border-color:rgb(var(--c-primary));box-shadow:0 16px 32px -18px rgba(0,0,0,.45)}
+        .dl-ico{flex-shrink:0;width:46px;height:46px;border-radius:13px;display:flex;align-items:center;justify-content:center;
+          font-size:23px;background:rgb(var(--c-surface-2));border:1px solid rgb(var(--c-border))}
+        .dl-ico-lg{width:68px;height:68px;border-radius:18px;font-size:34px}
+        .dl-card-body{flex:1;min-width:0}
+        .dl-card-title{font-weight:700;font-size:15px;color:rgb(var(--c-text));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .dl-card-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
+        .dl-chip{font-size:11px;font-weight:600;color:rgb(var(--c-text-2));background:rgb(var(--c-surface-2));padding:2px 8px;border-radius:999px}
+        .dl-chip-link{color:rgb(var(--c-primary));background:rgba(91,91,214,.1)}
+        .dl-card-dl{flex-shrink:0;text-align:right}
+        .dl-dl-n{font-size:16px;font-weight:800;color:rgb(var(--c-text))}
+        .dl-dl-l{font-size:10px;text-transform:uppercase;letter-spacing:.04em;color:rgb(var(--c-muted))}
+        .dl-btn{display:inline-flex;align-items:center;gap:6px;font:inherit;font-size:14px;font-weight:600;padding:9px 16px;border-radius:999px;
+          border:1px solid rgb(var(--c-border));background:rgb(var(--c-surface));color:rgb(var(--c-text));cursor:pointer;text-decoration:none;transition:border-color .15s,transform .15s}
+        .dl-btn:hover{border-color:rgb(var(--c-primary));transform:translateY(-1px)}
+        .dl-ok{background:rgb(var(--c-primary));border-color:rgb(var(--c-primary));color:#fff}
+        .dl-ok:hover{border-color:rgb(var(--c-primary))}
+        .dl-del,.dl-x{color:rgb(var(--c-muted))}.dl-del:hover,.dl-x:hover{border-color:#dc2626;color:#dc2626}
+        .dl-blank{text-align:center;padding:60px 16px;border:1px dashed rgb(var(--c-border));border-radius:18px}
+        .dl-blank-ico{font-size:48px;opacity:.55;margin-bottom:10px}.dl-blank-t{font-size:17px;font-weight:700;color:rgb(var(--c-text));margin-bottom:4px}
+        .dl-crumb{margin-bottom:14px}.dl-back{color:rgb(var(--c-primary));text-decoration:none;font-size:14px;font-weight:600}
+        .dl-d-head{display:flex;align-items:center;gap:18px;margin-bottom:20px}
+        .dl-d-title{font-size:27px;font-weight:800;letter-spacing:-.01em;margin:0;color:rgb(var(--c-text))}
+        .dl-d-headmeta{min-width:0}
+        .dl-getrow{display:flex;align-items:center;gap:14px;margin-bottom:24px;flex-wrap:wrap}
+        .dl-get{font-size:15px;padding:13px 26px;box-shadow:0 12px 26px -12px rgb(var(--c-primary))}
+        .dl-getcount{font-weight:600}
+        .dl-desc{color:rgb(var(--c-text-2));line-height:1.7;margin-bottom:22px;white-space:pre-wrap}
+        .dl-info{margin:0;border:1px solid rgb(var(--c-border));border-radius:14px;overflow:hidden}
         .dl-row{display:flex;border-top:1px solid rgb(var(--c-border))}.dl-row:first-child{border-top:none}
-        .dl-row dt{width:140px;flex-shrink:0;padding:10px 16px;font-weight:600;color:rgb(var(--c-text-2));background:rgb(var(--c-surface-2))}
-        .dl-row dd{margin:0;padding:10px 16px;color:rgb(var(--c-text))}
+        .dl-row dt{width:150px;flex-shrink:0;padding:12px 18px;font-weight:600;font-size:13px;color:rgb(var(--c-text-2));background:rgb(var(--c-surface-2))}
+        .dl-row dd{margin:0;padding:12px 18px;font-size:14px;color:rgb(var(--c-text))}
         .dl-row a{color:rgb(var(--c-primary));text-decoration:none}
-        .dl-getrow{display:flex;align-items:center;gap:10px}
-        .dl-get{font-size:15px;padding:11px 22px}
-        .dl-form,.dl-catform{border:1px solid rgb(var(--c-border));border-radius:14px;background:rgb(var(--c-surface));padding:18px}
-        .dl-catform{display:flex;gap:8px;margin-top:10px;align-items:center}
-        .dl-l{display:block;font-size:13px;font-weight:600;color:rgb(var(--c-text-2));margin-bottom:12px}
-        .dl-l input,.dl-l textarea,.dl-l select,.dl-catform input{display:block;width:100%;margin-top:5px;font:inherit;font-size:14px;font-weight:400;
-          padding:9px 11px;border-radius:8px;border:1px solid rgb(var(--c-border));background:rgb(var(--c-appbg,var(--c-surface)));color:rgb(var(--c-text))}
-        .dl-catform input{margin-top:0}
-        .dl-source{margin:6px 0 14px;border-top:1px dashed rgb(var(--c-border));padding-top:12px}
-        .dl-tabs{display:flex;gap:6px;margin-bottom:12px}
-        .dl-tab{font:inherit;font-size:13px;font-weight:600;padding:6px 12px;border-radius:999px;border:1px solid rgb(var(--c-border));
+        .dl-m-title{font-size:26px;margin-bottom:20px}
+        .dl-panel{border:1px solid rgb(var(--c-border));border-radius:18px;background:rgb(var(--c-surface));padding:20px 22px}
+        .dl-rows{margin-bottom:12px}
+        .dl-grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
+        .dl-l{display:block;font-size:13px;font-weight:600;color:rgb(var(--c-text-2));margin-bottom:14px}
+        .dl-l input,.dl-l textarea,.dl-l select,.dl-catform input{display:block;width:100%;margin-top:6px;font:inherit;font-size:14px;font-weight:400;
+          padding:10px 12px;border-radius:9px;border:1px solid rgb(var(--c-border));background:rgb(var(--c-appbg,var(--c-surface)));color:rgb(var(--c-text))}
+        .dl-l input:focus,.dl-l textarea:focus,.dl-l select:focus,.dl-catform input:focus{outline:none;border-color:rgb(var(--c-primary))}
+        .dl-l-inline{display:flex;align-items:center;gap:10px;margin:0;flex:1}.dl-l-inline input{margin-top:0;width:120px}
+        .dl-catform{display:flex;gap:10px;align-items:center;margin-top:6px}.dl-catform input{margin-top:0}
+        .dl-source{margin:4px 0 16px;border-top:1px dashed rgb(var(--c-border));padding-top:14px}
+        .dl-tabs{display:flex;gap:6px;margin-bottom:14px}
+        .dl-tab{font:inherit;font-size:13px;font-weight:600;padding:7px 14px;border-radius:999px;border:1px solid rgb(var(--c-border));
           background:rgb(var(--c-surface));color:rgb(var(--c-text-2));cursor:pointer}
         .dl-tab.on{background:rgb(var(--c-primary));border-color:rgb(var(--c-primary));color:#fff}
-        .dl-cf-foot{display:flex;align-items:center;gap:12px;margin-top:6px}
-        .dl-srow{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;border:1px solid rgb(var(--c-border));
-          border-radius:10px;background:rgb(var(--c-surface));margin-bottom:6px;color:rgb(var(--c-text))}
-        .dl-x{border:none;background:none;font-size:18px;color:rgb(var(--c-muted));cursor:pointer;line-height:1}
+        .dl-hint{font-size:12px;color:rgb(var(--c-muted));margin:2px 0 0}
+        .dl-drop{display:flex;flex-direction:column;align-items:center;gap:8px;padding:26px;border:1.5px dashed rgb(var(--c-border));
+          border-radius:12px;cursor:pointer;color:rgb(var(--c-text-2));text-align:center;transition:border-color .15s,background .15s}
+        .dl-drop:hover{border-color:rgb(var(--c-primary));background:rgb(var(--c-surface-2))}
+        .dl-drop-ico{font-size:26px}
+        .dl-cf-foot{display:flex;align-items:center;gap:12px;margin-top:8px}
+        .dl-srow{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 14px;border:1px solid rgb(var(--c-border));
+          border-radius:11px;background:rgb(var(--c-surface));margin-bottom:7px}
+        .dl-srow-name{color:rgb(var(--c-text));font-weight:500;display:flex;align-items:center;gap:8px}
+        .dl-srow-name a{color:rgb(var(--c-text));text-decoration:none}.dl-srow-name a:hover{color:rgb(var(--c-primary))}
+        .dl-x{border:1px solid transparent;background:none;font-size:18px;cursor:pointer;line-height:1;width:26px;height:26px;border-radius:7px}
+        @media(max-width:560px){.dl-hero{flex-direction:column;align-items:flex-start}.dl-grid2{grid-template-columns:1fr}}
         CSS;
     }
 }
