@@ -102,7 +102,7 @@ class Extension extends ServiceProvider
                 $data = $request->validate([
                     'name' => 'required|string|max:120',
                     'description' => 'nullable|string|max:1000',
-                    'icon' => 'nullable|string|max:16',
+                    'icon' => 'nullable|string|max:2048',
                 ]);
                 $c = DlCategory::create([
                     'name' => $data['name'],
@@ -122,7 +122,7 @@ class Extension extends ServiceProvider
                 abort_unless($c, 404);
                 $data = $request->validate([
                     'name' => 'nullable|string|max:120',
-                    'icon' => 'nullable|string|max:16',
+                    'icon' => 'nullable|string|max:2048',
                 ]);
                 if (filled($data['name'] ?? null)) {
                     $c->name = $data['name'];
@@ -276,17 +276,43 @@ class Extension extends ServiceProvider
         if ($v === '') {
             return null;
         }
-        $origin = rtrim(url('/'), '/');
+        // Already a relative path — same-origin by definition.
+        if (str_starts_with($v, '/')) {
+            return mb_substr($v, 0, 2048);
+        }
+        // Absolute URL: accept only if it points at this site, and store it as a
+        // relative path so http/https (e.g. behind TLS-terminating Herd) both work.
+        $host = parse_url($v, PHP_URL_HOST);
+        if ($host && strcasecmp($host, request()->getHost()) === 0) {
+            $path = parse_url($v, PHP_URL_PATH) ?: '/';
+            $q = parse_url($v, PHP_URL_QUERY);
 
-        return (str_starts_with($v, '/') || str_starts_with($v, $origin)) ? mb_substr($v, 0, 500) : null;
+            return mb_substr($path.($q ? '?'.$q : ''), 0, 2048);
+        }
+
+        return null;
     }
 
-    /** Only allow one of the preset category icons. */
+    /** A preset emoji, or a same-origin uploaded image URL. */
     private static function safeIcon(?string $v): ?string
     {
         $v = trim((string) $v);
+        if (in_array($v, self::ICONS, true)) {
+            return $v;
+        }
 
-        return in_array($v, self::ICONS, true) ? $v : null;
+        return self::safeImage($v); // a custom uploaded icon (same-origin only)
+    }
+
+    /** Render a category icon — an <img> for a custom upload, else the emoji. */
+    private static function catIcon(?string $icon): string
+    {
+        $icon = $icon ?: '📁';
+        if (str_starts_with($icon, '/') || preg_match('#^https?://#i', $icon)) {
+            return '<img class="dl-cat-img" src="'.self::e($icon).'" alt="">';
+        }
+
+        return self::e($icon);
     }
 
     private static function uniqueSlug(string $model, string $name): string
@@ -348,8 +374,9 @@ class Extension extends ServiceProvider
         };
 
         $sections = '';
-        $render = function ($title, $count, $desc, $items) use ($e) {
-            return '<section class="dl-sec"><div class="dl-sec-head"><h2 class="dl-h2">'.$e($title)
+        $render = function ($title, $count, $desc, $items, $iconHtml = '') use ($e) {
+            return '<section class="dl-sec"><div class="dl-sec-head"><h2 class="dl-h2">'
+                .($iconHtml ? '<span class="dl-sec-ico">'.$iconHtml.'</span>' : '').$e($title)
                 .'</h2><span class="dl-count">'.$count.'</span></div>'
                 .($desc ? '<p class="dl-muted dl-sec-desc">'.$e($desc).'</p>' : '')
                 .'<div class="dl-grid">'.$items.'</div></section>';
@@ -359,7 +386,7 @@ class Extension extends ServiceProvider
             if ($items->isEmpty()) {
                 continue;
             }
-            $sections .= $render(($cat->icon ? $cat->icon.' ' : '').$cat->name, $items->count(), $cat->description, $items->map($card)->implode(''));
+            $sections .= $render($cat->name, $items->count(), $cat->description, $items->map($card)->implode(''), $cat->icon ? self::catIcon($cat->icon) : '');
         }
         $loose = ($grouped[null] ?? collect());
         if ($loose->isNotEmpty()) {
@@ -439,8 +466,6 @@ class Extension extends ServiceProvider
         if ($cat) {
             $tags .= '<span class="dl-chip">'.$e($cat->name).'</span>';
         }
-        $icon = self::iconFor($d);
-
         $gallery = '';
         if (is_array($d->screenshots) && $d->screenshots) {
             $imgs = collect($d->screenshots)->map(fn ($u) => '<a class="dl-shot" href="'.$e($u).'" target="_blank" rel="noopener" style="background-image:url(\''.$e($u).'\')"></a>')->implode('');
@@ -451,11 +476,8 @@ class Extension extends ServiceProvider
         <div class="dl-detail">
           <div class="dl-crumb">{$crumb}</div>
           <div class="dl-d-head">
-            <div class="dl-ico dl-ico-lg">{$icon}</div>
-            <div class="dl-d-headmeta">
-              <h1 class="dl-d-title">{$e($d->title)}</h1>
-              <div class="dl-card-chips">{$tags}</div>
-            </div>
+            <h1 class="dl-d-title">{$e($d->title)}</h1>
+            <div class="dl-card-chips">{$tags}</div>
           </div>
           <div class="dl-getrow">
             <a class="dl-btn dl-ok dl-get" href="/downloads/{$e($d->slug)}/get">⬇&nbsp; {$btn}</a>
@@ -489,19 +511,26 @@ class Extension extends ServiceProvider
         $counts = DlDownload::selectRaw('category_id, count(*) c')->groupBy('category_id')->pluck('c', 'category_id');
         $maxMb = (int) ExtensionManager::setting('convoro-downloads', 'max_upload_mb', 128);
 
+        $isImg = fn ($i) => $i && (str_starts_with($i, '/') || preg_match('#^https?://#i', $i));
         $catOptions = '<option value="">— No category —</option>'
-            .$cats->map(fn ($c) => '<option value="'.$c->id.'">'.($c->icon ? $e($c->icon).' ' : '').$e($c->name).'</option>')->implode('');
-        $editIconOpts = fn ($id, $cur) => collect(self::ICONS)->map(fn ($i) => '<button type="button" class="dl-iconopt'.($cur === $i ? ' on' : '').'" data-seticon="'.$id.'" data-icon="'.$e($i).'">'.$e($i).'</button>')->implode('');
-        $newIconOpts = collect(self::ICONS)->map(fn ($i) => '<button type="button" class="dl-iconopt'.($i === '📁' ? ' on' : '').'" data-icon="'.$e($i).'">'.$e($i).'</button>')->implode('');
+            .$cats->map(fn ($c) => '<option value="'.$c->id.'">'.(($c->icon && ! $isImg($c->icon)) ? $e($c->icon).' ' : '').$e($c->name).'</option>')->implode('');
+        $uploadTile = fn ($t) => '<button type="button" class="dl-iconopt dl-iconup" data-upload="'.$t.'" title="Upload a custom icon">⬆</button>';
+        $editIconOpts = function ($id, $cur) use ($e, $isImg, $uploadTile) {
+            $out = $isImg($cur) ? '<span class="dl-iconopt on" style="background-image:url(\''.$e($cur).'\')"></span>' : '';
+            $out .= collect(self::ICONS)->map(fn ($i) => '<button type="button" class="dl-iconopt'.((! $isImg($cur) && $cur === $i) ? ' on' : '').'" data-seticon="'.$id.'" data-icon="'.$e($i).'">'.$e($i).'</button>')->implode('');
+
+            return $out.$uploadTile($id);
+        };
+        $newIconOpts = collect(self::ICONS)->map(fn ($i) => '<button type="button" class="dl-iconopt'.($i === '📁' ? ' on' : '').'" data-icon="'.$e($i).'">'.$e($i).'</button>')->implode('').$uploadTile('new');
         $catList = $cats->map(fn ($c) => '<div class="dl-srow">'
-            .'<span class="dl-srow-name"><button type="button" class="dl-cat-ico" data-editicon="'.$c->id.'" title="Change icon">'.$e($c->icon ?: '📁').'</button> '.$e($c->name)
+            .'<span class="dl-srow-name"><button type="button" class="dl-cat-ico" data-editicon="'.$c->id.'" title="Change icon">'.self::catIcon($c->icon).'</button> '.$e($c->name)
             .' <span class="dl-count dl-count-sm">'.((int) ($counts[$c->id] ?? 0)).'</span></span>'
             .'<button class="dl-x" data-delcat="'.$c->id.'" title="Delete category">×</button></div>'
             .'<div class="dl-iconedit dl-iconrow" id="dl-iconedit-'.$c->id.'">'.$editIconOpts($c->id, $c->icon).'</div>')->implode('')
             ?: '<p class="dl-muted">No categories yet — add one below.</p>';
 
         $downloads = DlDownload::orderByDesc('created_at')->get()->map(fn ($d) => '<div class="dl-srow">'
-            .'<span class="dl-srow-name">'.self::iconFor($d).' <a href="/downloads/'.$e($d->slug).'">'.$e($d->title).'</a>'
+            .'<span class="dl-srow-name"><a href="/downloads/'.$e($d->slug).'">'.$e($d->title).'</a>'
             .' <span class="dl-muted">'.number_format($d->download_count).' dl</span></span>'
             .'<button class="dl-x" data-deldl="'.$d->id.'" title="Delete download">×</button></div>')->implode('')
             ?: '<p class="dl-muted">No downloads yet.</p>';
@@ -545,7 +574,8 @@ class Extension extends ServiceProvider
 
           <section class="dl-sec dl-panel">
             <h2 class="dl-h2">Categories</h2>
-            <p class="dl-muted dl-sec-desc">Group your downloads — click a category's icon to change it. Deleting a category leaves its downloads uncategorised.</p>
+            <p class="dl-muted dl-sec-desc">Group your downloads — click a category's icon to change it (pick an emoji or ⬆ upload your own). Deleting a category leaves its downloads uncategorised.</p>
+            <input type="file" id="dl-cat-file" accept="image/png,image/jpeg,image/gif,image/webp,image/svg+xml" hidden>
             <div id="dl-cats" class="dl-rows">{$catList}</div>
             <form id="dl-catform" class="dl-catadd">
               <div class="dl-iconrow" id="dl-newicon">{$newIconOpts}</div>
@@ -646,10 +676,37 @@ class Extension extends ServiceProvider
           });
         }
 
+        // Custom icon uploads (shared file input; target = 'new' or a category id).
+        var catFile = document.getElementById('dl-cat-file');
+        var catUploadTarget = null;
+        catFile && catFile.addEventListener('change', function () {
+          var f = catFile.files && catFile.files[0]; if (!f) return;
+          var target = catUploadTarget; catFile.value = '';
+          var fd = new FormData(); fd.append('file', f);
+          fetch('/uploads/image', { method: 'POST', headers: { 'X-CSRF-TOKEN': csrf, Accept: 'application/json' }, credentials: 'same-origin', body: fd })
+            .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
+            .then(function (d) {
+              if (!d.url) return;
+              if (target === 'new') {
+                var h = document.querySelector('#dl-catform [name="icon"]'); if (h) h.value = d.url;
+                var row = document.getElementById('dl-newicon');
+                row.querySelectorAll('.dl-iconopt').forEach(function (x) { x.classList.remove('on'); });
+                var up = row.querySelector('[data-upload="new"]');
+                if (up) { up.classList.add('on'); up.textContent = ''; up.style.backgroundImage = 'url(' + d.url + ')'; up.style.backgroundSize = 'cover'; }
+              } else {
+                fetch('/api/ext/dl/categories/' + target, { method: 'POST', headers: H, credentials: 'same-origin', body: JSON.stringify({ icon: d.url }) })
+                  .then(function (r) { if (r.ok) location.reload(); });
+              }
+            })
+            .catch(function () { alert('Upload failed.'); });
+        });
+
         var newIcon = document.getElementById('dl-newicon');
         newIcon && newIcon.addEventListener('click', function (ev) {
+          var up = ev.target.closest('[data-upload]');
+          if (up) { catUploadTarget = up.getAttribute('data-upload'); catFile && catFile.click(); return; }
           var o = ev.target.closest('[data-icon]'); if (!o) return;
-          newIcon.querySelectorAll('.dl-iconopt').forEach(function (x) { x.classList.remove('on'); });
+          newIcon.querySelectorAll('.dl-iconopt').forEach(function (x) { x.classList.remove('on'); x.style.backgroundImage = ''; });
           o.classList.add('on');
           var h = document.querySelector('#dl-catform [name="icon"]'); if (h) h.value = o.getAttribute('data-icon');
         });
@@ -663,6 +720,8 @@ class Extension extends ServiceProvider
         });
 
         document.getElementById('dl-cats').addEventListener('click', function (ev) {
+          var up = ev.target.closest('[data-upload]');
+          if (up) { catUploadTarget = up.getAttribute('data-upload'); catFile && catFile.click(); return; }
           var edit = ev.target.closest('[data-editicon]');
           if (edit) { var row = document.getElementById('dl-iconedit-' + edit.getAttribute('data-editicon')); if (row) row.classList.toggle('open'); return; }
           var set = ev.target.closest('[data-seticon]');
@@ -803,9 +862,15 @@ class Extension extends ServiceProvider
           background:rgb(var(--c-surface));cursor:pointer;line-height:1;padding:0}
         .dl-iconopt:hover{border-color:rgb(var(--c-primary))}
         .dl-iconopt.on{background:rgba(91,91,214,.13);border-color:rgb(var(--c-primary))}
+        .dl-iconopt[style*="background-image"]{background-size:cover;background-position:center;color:transparent}
+        .dl-iconup{font-size:14px;color:rgb(var(--c-text-2))}
         .dl-cat-ico{font-size:17px;width:32px;height:32px;border-radius:9px;border:1px solid transparent;
-          background:rgb(var(--c-surface-2));cursor:pointer;line-height:1;padding:0;flex-shrink:0}
+          background:rgb(var(--c-surface-2));cursor:pointer;line-height:1;padding:0;flex-shrink:0;overflow:hidden;
+          display:inline-flex;align-items:center;justify-content:center}
         .dl-cat-ico:hover{border-color:rgb(var(--c-primary))}
+        .dl-cat-img{width:100%;height:100%;object-fit:cover;border-radius:inherit;display:block}
+        .dl-sec-ico{display:inline-flex;align-items:center;margin-right:8px;vertical-align:middle}
+        .dl-sec-ico .dl-cat-img{width:1.1em;height:1.1em;border-radius:5px}
         .dl-iconedit{display:none;margin:-2px 0 8px;padding:11px;border:1px solid rgb(var(--c-border));border-radius:11px;background:rgb(var(--c-surface-2))}
         .dl-iconedit.open{display:flex}
         .dl-source{margin:4px 0 16px;border-top:1px dashed rgb(var(--c-border));padding-top:14px}
