@@ -1,10 +1,10 @@
 {
   "id": "convoro-downloads",
   "name": "Downloads",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "A downloads directory for Convoro — organise files into categories, link a GitHub release or upload a .zip/.exe, with per-download counts. Free first-party extension.",
   "author": "Convoro",
-  "convoro": ">=1.39.2",
+  "convoro": ">=1.39.5",
   "type": "extension",
   "namespace": "Convoro\\Ext\\Downloads\\",
   "provider": "Convoro\\Ext\\Downloads\\Extension",
