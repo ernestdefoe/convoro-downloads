@@ -129,7 +129,11 @@ class Extension extends ServiceProvider
                     'source' => 'required|string|max:1024',   // owner/repo, a URL, or an upload path
                     'file_name' => 'nullable|string|max:255',
                     'file_size' => 'nullable|integer',
+                    'screenshots' => 'nullable|array|max:12',
+                    'screenshots.*' => 'string|max:500',
                 ]);
+
+                $shots = collect($data['screenshots'] ?? [])->map(fn ($u) => self::safeImage($u))->filter()->values()->all();
 
                 $fields = [
                     'user_id' => Auth::id(),
@@ -139,6 +143,7 @@ class Extension extends ServiceProvider
                     'category_id' => $data['category_id'] ?: null,
                     'version' => $data['version'] ?? null,
                     'image' => self::safeImage($data['image'] ?? null),
+                    'screenshots' => $shots ?: null,
                 ];
 
                 // An uploaded file (the upload route stores under "dl/…").
@@ -291,14 +296,23 @@ class Extension extends ServiceProvider
             if ($d->type === 'link') {
                 $chips .= '<span class="dl-chip dl-chip-link">External</span>';
             }
-            $hay = $e(Str::lower($d->title.' '.$d->version.' '.$d->repo));
+            $hay = $e(Str::lower($d->title.' '.$d->excerpt(160).' '.$d->version.' '.$d->repo));
+            $cover = $d->cover();
+            $coverHtml = $cover
+                ? '<div class="dl-cover" style="background-image:url(\''.$e($cover).'\')"></div>'
+                : '<div class="dl-cover dl-cover-blank"><span>'.self::iconFor($d).'</span></div>';
+            $excerpt = $d->excerpt(120);
+            $descHtml = $excerpt ? '<p class="dl-card-desc">'.$e($excerpt).'</p>' : '';
 
             return '<a class="dl-card" href="/downloads/'.$e($d->slug).'" data-hay="'.$hay.'">'
-                .'<div class="dl-ico">'.self::iconFor($d).'</div>'
-                .'<div class="dl-card-body"><div class="dl-card-title">'.$e($d->title).'</div>'
-                .'<div class="dl-card-chips">'.($chips ?: '<span class="dl-chip">Download</span>').'</div></div>'
-                .'<div class="dl-card-dl"><div class="dl-dl-n">'.number_format($d->download_count).'</div><div class="dl-dl-l">downloads</div></div>'
-                .'</a>';
+                .$coverHtml
+                .'<div class="dl-card-pad">'
+                .'<div class="dl-card-head"><div class="dl-ico dl-ico-sm">'.self::iconFor($d).'</div>'
+                .'<div class="dl-card-title">'.$e($d->title).'</div></div>'
+                .$descHtml
+                .'<div class="dl-card-foot"><div class="dl-card-chips">'.$chips.'</div>'
+                .'<div class="dl-card-dl"><span class="dl-dl-n">'.number_format($d->download_count).'</span> <span class="dl-dl-l">dl</span></div></div>'
+                .'</div></a>';
         };
 
         $sections = '';
@@ -395,6 +409,12 @@ class Extension extends ServiceProvider
         }
         $icon = self::iconFor($d);
 
+        $gallery = '';
+        if (is_array($d->screenshots) && $d->screenshots) {
+            $imgs = collect($d->screenshots)->map(fn ($u) => '<a class="dl-shot" href="'.$e($u).'" target="_blank" rel="noopener" style="background-image:url(\''.$e($u).'\')"></a>')->implode('');
+            $gallery = '<div class="dl-gallery-wrap"><h2 class="dl-h2 dl-gallery-h">Screenshots</h2><div class="dl-gallery">'.$imgs.'</div></div>';
+        }
+
         $body = <<<HTML
         <div class="dl-detail">
           <div class="dl-crumb">{$crumb}</div>
@@ -411,6 +431,7 @@ class Extension extends ServiceProvider
             {$manage}
           </div>
           {$desc}
+          {$gallery}
           <dl class="dl-info">{$rows}</dl>
         </div>
         HTML;
@@ -449,7 +470,41 @@ class Extension extends ServiceProvider
             .'<button class="dl-x" data-deldl="'.$d->id.'" title="Delete download">×</button></div>')->implode('')
             ?: '<p class="dl-muted">No downloads yet.</p>';
 
-        $heading = $embedded ? '' : '<h1 class="dl-title dl-m-title">Manage downloads</h1>';
+        // "Add a download" is a full-page task (with screenshots) — only on the
+        // standalone /downloads/manage page, not embedded in the admin pane. The
+        // admin pane gets a clear link to it up top instead.
+        $heading = $embedded
+            ? '<div class="dl-topbar"><div class="dl-muted">Categories &amp; settings. Adding downloads (with screenshots) happens on the full manager.</div>'
+                .'<a class="dl-btn dl-ok" href="/downloads/manage" target="_blank">Add a download ↗</a></div>'
+            : '<h1 class="dl-title dl-m-title">Manage downloads</h1>';
+        $addSection = $embedded ? '' : <<<HTML
+          <section class="dl-sec dl-panel">
+            <h2 class="dl-h2">Add a download</h2>
+            <form id="dl-form">
+              <label class="dl-l">Title<input name="title" required placeholder="What is it?"></label>
+              <div class="dl-grid2">
+                <label class="dl-l">Category<select name="category_id">{$catOptions}</select></label>
+                <label class="dl-l">Version (optional)<input name="version" placeholder="e.g. 1.2.0"></label>
+              </div>
+              <label class="dl-l">Description<textarea name="description" rows="3" placeholder="What's in it, changelog, notes…"></textarea></label>
+              <label class="dl-l">Screenshots (optional)
+                <div id="dl-shots" class="dl-shots"></div>
+                <label class="dl-shot-add" for="dl-shot-input"><span class="dl-shot-plus">＋</span> Add images</label>
+                <input type="file" id="dl-shot-input" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+              </label>
+              <div class="dl-source">
+                <div class="dl-tabs"><button type="button" class="dl-tab on" data-tab="link">🔗 GitHub / link</button><button type="button" class="dl-tab" data-tab="file">⬆ Upload a file</button></div>
+                <div class="dl-pane" data-pane="link"><label class="dl-l">GitHub repo or URL<input name="source" placeholder="owner/repo  ·  or  ·  https://…"></label>
+                  <p class="dl-hint">Paste <b>owner/repo</b> to track its latest GitHub release, or any direct download URL.</p></div>
+                <div class="dl-pane" data-pane="file" style="display:none">
+                  <label class="dl-drop" for="dl-file"><span class="dl-drop-ico">⬆</span><span id="dl-file-status">Choose a file to upload (max {$maxMb} MB)</span></label>
+                  <input type="file" id="dl-file" class="dl-file" hidden>
+                </div>
+              </div>
+              <div class="dl-cf-foot"><button type="submit" class="dl-btn dl-ok">Add download</button><span id="dl-msg" class="dl-muted"></span></div>
+            </form>
+          </section>
+        HTML;
 
         $body = <<<HTML
         <div class="dl-manage">
@@ -465,27 +520,7 @@ class Extension extends ServiceProvider
             </form>
           </section>
 
-          <section class="dl-sec dl-panel">
-            <h2 class="dl-h2">Add a download</h2>
-            <form id="dl-form">
-              <label class="dl-l">Title<input name="title" required placeholder="What is it?"></label>
-              <div class="dl-grid2">
-                <label class="dl-l">Category<select name="category_id">{$catOptions}</select></label>
-                <label class="dl-l">Version (optional)<input name="version" placeholder="e.g. 1.2.0"></label>
-              </div>
-              <label class="dl-l">Description<textarea name="description" rows="3" placeholder="What's in it, changelog, notes…"></textarea></label>
-              <div class="dl-source">
-                <div class="dl-tabs"><button type="button" class="dl-tab on" data-tab="link">🔗 GitHub / link</button><button type="button" class="dl-tab" data-tab="file">⬆ Upload a file</button></div>
-                <div class="dl-pane" data-pane="link"><label class="dl-l">GitHub repo or URL<input name="source" placeholder="owner/repo  ·  or  ·  https://…"></label>
-                  <p class="dl-hint">Paste <b>owner/repo</b> to track its latest GitHub release, or any direct download URL.</p></div>
-                <div class="dl-pane" data-pane="file" style="display:none">
-                  <label class="dl-drop" for="dl-file"><span class="dl-drop-ico">⬆</span><span id="dl-file-status">Choose a file to upload (max {$maxMb} MB)</span></label>
-                  <input type="file" id="dl-file" class="dl-file" hidden>
-                </div>
-              </div>
-              <div class="dl-cf-foot"><button type="submit" class="dl-btn dl-ok">Add download</button><span id="dl-msg" class="dl-muted"></span></div>
-            </form>
-          </section>
+          {$addSection}
 
           <section class="dl-sec dl-panel">
             <h2 class="dl-h2">All downloads</h2>
@@ -505,48 +540,74 @@ class Extension extends ServiceProvider
 
         $js = <<<'JS'
         var form = document.getElementById('dl-form');
-        var upload = { path: '', name: '', size: 0 };
+        if (form) {
+          var upload = { path: '', name: '', size: 0 };
+          var shots = [];
 
-        document.querySelectorAll('.dl-tab').forEach(function (t) {
-          t.addEventListener('click', function () {
-            document.querySelectorAll('.dl-tab').forEach(function (x) { x.classList.remove('on'); });
-            t.classList.add('on');
-            var tab = t.getAttribute('data-tab');
-            document.querySelectorAll('.dl-pane').forEach(function (p) { p.style.display = p.getAttribute('data-pane') === tab ? '' : 'none'; });
+          document.querySelectorAll('.dl-tab').forEach(function (t) {
+            t.addEventListener('click', function () {
+              document.querySelectorAll('.dl-tab').forEach(function (x) { x.classList.remove('on'); });
+              t.classList.add('on');
+              var tab = t.getAttribute('data-tab');
+              document.querySelectorAll('.dl-pane').forEach(function (p) { p.style.display = p.getAttribute('data-pane') === tab ? '' : 'none'; });
+            });
           });
-        });
 
-        var fileInput = document.getElementById('dl-file');
-        fileInput && fileInput.addEventListener('change', function () {
-          var f = fileInput.files && fileInput.files[0]; if (!f) return;
-          var st = document.getElementById('dl-file-status'); st.textContent = 'Uploading ' + f.name + '…';
-          var fd = new FormData(); fd.append('file', f);
-          fetch('/api/ext/dl/upload', { method: 'POST', headers: { 'X-CSRF-TOKEN': csrf, Accept: 'application/json' }, credentials: 'same-origin', body: fd })
-            .then(function (r) { return r.ok ? r.json() : r.json().then(function (d) { throw new Error(d.message || 'Upload failed'); }); })
-            .then(function (d) { upload = d; st.textContent = 'Ready: ' + d.name; })
-            .catch(function (err) { st.textContent = err.message || 'Upload failed.'; });
-        });
+          var fileInput = document.getElementById('dl-file');
+          fileInput && fileInput.addEventListener('change', function () {
+            var f = fileInput.files && fileInput.files[0]; if (!f) return;
+            var st = document.getElementById('dl-file-status'); st.textContent = 'Uploading ' + f.name + '…';
+            var fd = new FormData(); fd.append('file', f);
+            fetch('/api/ext/dl/upload', { method: 'POST', headers: { 'X-CSRF-TOKEN': csrf, Accept: 'application/json' }, credentials: 'same-origin', body: fd })
+              .then(function (r) { return r.ok ? r.json() : r.json().then(function (d) { throw new Error(d.message || 'Upload failed'); }); })
+              .then(function (d) { upload = d; st.textContent = 'Ready: ' + d.name; })
+              .catch(function (err) { st.textContent = err.message || 'Upload failed.'; });
+          });
 
-        form.addEventListener('submit', function (ev) {
-          ev.preventDefault();
-          var msg = document.getElementById('dl-msg');
-          function v(n) { var el = form.querySelector('[name="' + n + '"]'); return el ? el.value.trim() : ''; }
-          var activeTab = document.querySelector('.dl-tab.on').getAttribute('data-tab');
-          var payload = { title: v('title'), category_id: v('category_id') || null, description: v('description'), version: v('version') };
-          if (activeTab === 'file') {
-            if (!upload.path) { msg.textContent = 'Upload a file first.'; return; }
-            payload.source = upload.path; payload.file_name = upload.name; payload.file_size = upload.size;
-          } else {
-            payload.source = v('source');
-            if (!payload.source) { msg.textContent = 'Enter a GitHub repo or URL.'; return; }
+          // Screenshots — upload each image, show removable thumbnails.
+          var shotInput = document.getElementById('dl-shot-input');
+          var shotBox = document.getElementById('dl-shots');
+          function renderShots() {
+            shotBox.innerHTML = shots.map(function (u, i) {
+              return '<div class="dl-thumb" style="background-image:url(\'' + u + '\')"><button type="button" class="dl-thumb-x" data-i="' + i + '">×</button></div>';
+            }).join('');
           }
-          if (!payload.title) { msg.textContent = 'Title is required.'; return; }
-          msg.textContent = 'Saving…';
-          fetch('/api/ext/dl/downloads', { method: 'POST', headers: H, credentials: 'same-origin', body: JSON.stringify(payload) })
-            .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
-            .then(function (res) { if (res.ok) location.reload(); else msg.textContent = (res.d && res.d.message) || 'Could not save.'; })
-            .catch(function () { msg.textContent = 'Could not save.'; });
-        });
+          shotBox && shotBox.addEventListener('click', function (ev) {
+            var x = ev.target.closest('.dl-thumb-x'); if (!x) return;
+            shots.splice(parseInt(x.getAttribute('data-i'), 10), 1); renderShots();
+          });
+          shotInput && shotInput.addEventListener('change', function () {
+            Array.prototype.slice.call(shotInput.files || []).forEach(function (f) {
+              var fd = new FormData(); fd.append('file', f);
+              fetch('/uploads/image', { method: 'POST', headers: { 'X-CSRF-TOKEN': csrf, Accept: 'application/json' }, credentials: 'same-origin', body: fd })
+                .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
+                .then(function (d) { if (d.url) { shots.push(d.url); renderShots(); } })
+                .catch(function () {});
+            });
+            shotInput.value = '';
+          });
+
+          form.addEventListener('submit', function (ev) {
+            ev.preventDefault();
+            var msg = document.getElementById('dl-msg');
+            function v(n) { var el = form.querySelector('[name="' + n + '"]'); return el ? el.value.trim() : ''; }
+            var activeTab = document.querySelector('.dl-tab.on').getAttribute('data-tab');
+            var payload = { title: v('title'), category_id: v('category_id') || null, description: v('description'), version: v('version'), screenshots: shots };
+            if (activeTab === 'file') {
+              if (!upload.path) { msg.textContent = 'Upload a file first.'; return; }
+              payload.source = upload.path; payload.file_name = upload.name; payload.file_size = upload.size;
+            } else {
+              payload.source = v('source');
+              if (!payload.source) { msg.textContent = 'Enter a GitHub repo or URL.'; return; }
+            }
+            if (!payload.title) { msg.textContent = 'Title is required.'; return; }
+            msg.textContent = 'Saving…';
+            fetch('/api/ext/dl/downloads', { method: 'POST', headers: H, credentials: 'same-origin', body: JSON.stringify(payload) })
+              .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+              .then(function (res) { if (res.ok) location.reload(); else msg.textContent = (res.d && res.d.message) || 'Could not save.'; })
+              .catch(function () { msg.textContent = 'Could not save.'; });
+          });
+        }
 
         document.getElementById('dl-catform').addEventListener('submit', function (ev) {
           ev.preventDefault();
@@ -608,21 +669,41 @@ class Extension extends ServiceProvider
         .dl-count{font-size:12px;font-weight:700;color:rgb(var(--c-muted));background:rgb(var(--c-surface-2));border-radius:999px;padding:2px 9px}
         .dl-count-sm{padding:1px 7px}
         .dl-sec-desc{margin:0 0 12px}
-        .dl-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
-        .dl-card{display:flex;align-items:center;gap:14px;padding:15px 16px;border:1px solid rgb(var(--c-border));
-          border-radius:16px;background:rgb(var(--c-surface));text-decoration:none;transition:transform .16s ease,border-color .16s ease,box-shadow .16s ease}
-        .dl-card:hover{transform:translateY(-3px);border-color:rgb(var(--c-primary));box-shadow:0 16px 32px -18px rgba(0,0,0,.45)}
+        .dl-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px}
+        .dl-card{display:flex;flex-direction:column;border:1px solid rgb(var(--c-border));border-radius:16px;
+          background:rgb(var(--c-surface));overflow:hidden;text-decoration:none;transition:transform .16s ease,border-color .16s ease,box-shadow .16s ease}
+        .dl-card:hover{transform:translateY(-4px);border-color:rgb(var(--c-primary));box-shadow:0 18px 36px -18px rgba(0,0,0,.5)}
+        .dl-cover{height:152px;background-size:cover;background-position:center;background-color:rgb(var(--c-surface-2))}
+        .dl-cover-blank{display:flex;align-items:center;justify-content:center;font-size:44px;opacity:.5;
+          background:radial-gradient(130% 130% at 30% 15%,rgba(91,91,214,.16),transparent 60%),rgb(var(--c-surface-2))}
+        .dl-card-pad{display:flex;flex-direction:column;gap:8px;padding:14px 16px 16px;flex:1}
+        .dl-card-head{display:flex;align-items:center;gap:10px}
         .dl-ico{flex-shrink:0;width:46px;height:46px;border-radius:13px;display:flex;align-items:center;justify-content:center;
           font-size:23px;background:rgb(var(--c-surface-2));border:1px solid rgb(var(--c-border))}
+        .dl-ico-sm{width:34px;height:34px;border-radius:10px;font-size:18px}
         .dl-ico-lg{width:68px;height:68px;border-radius:18px;font-size:34px}
-        .dl-card-body{flex:1;min-width:0}
-        .dl-card-title{font-weight:700;font-size:15px;color:rgb(var(--c-text));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-        .dl-card-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
+        .dl-card-title{font-weight:700;font-size:15.5px;color:rgb(var(--c-text));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .dl-card-desc{margin:0;font-size:13px;line-height:1.55;color:rgb(var(--c-text-2));
+          display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+        .dl-card-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;padding-top:4px}
+        .dl-card-chips{display:flex;flex-wrap:wrap;gap:5px}
         .dl-chip{font-size:11px;font-weight:600;color:rgb(var(--c-text-2));background:rgb(var(--c-surface-2));padding:2px 8px;border-radius:999px}
         .dl-chip-link{color:rgb(var(--c-primary));background:rgba(91,91,214,.1)}
-        .dl-card-dl{flex-shrink:0;text-align:right}
-        .dl-dl-n{font-size:16px;font-weight:800;color:rgb(var(--c-text))}
-        .dl-dl-l{font-size:10px;text-transform:uppercase;letter-spacing:.04em;color:rgb(var(--c-muted))}
+        .dl-card-dl{flex-shrink:0;color:rgb(var(--c-muted));font-size:12px;white-space:nowrap}
+        .dl-dl-n{font-weight:800;color:rgb(var(--c-text));font-size:14px}
+        .dl-dl-l{font-size:11px}
+        .dl-gallery-wrap{margin:26px 0}.dl-gallery-h{margin-bottom:12px}
+        .dl-gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
+        .dl-shot{display:block;aspect-ratio:16/10;border-radius:12px;border:1px solid rgb(var(--c-border));
+          background-size:cover;background-position:center;background-color:rgb(var(--c-surface-2));transition:transform .15s,box-shadow .15s}
+        .dl-shot:hover{transform:scale(1.02);box-shadow:0 12px 26px -14px rgba(0,0,0,.45)}
+        .dl-shots{display:flex;flex-wrap:wrap;gap:9px;margin:7px 0 0}
+        .dl-thumb{position:relative;width:88px;height:62px;border-radius:9px;background-size:cover;background-position:center;border:1px solid rgb(var(--c-border))}
+        .dl-thumb-x{position:absolute;top:-7px;right:-7px;width:21px;height:21px;border-radius:50%;border:2px solid rgb(var(--c-surface));background:#dc2626;color:#fff;font-size:12px;line-height:1;cursor:pointer;padding:0}
+        .dl-shot-add{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;color:rgb(var(--c-text-2));
+          background:rgb(var(--c-surface-2));border:1px dashed rgb(var(--c-border));border-radius:9px;padding:9px 15px;cursor:pointer;margin-top:8px;width:fit-content}
+        .dl-shot-add:hover{border-color:rgb(var(--c-primary));color:rgb(var(--c-primary))}
+        .dl-shot-plus{font-size:15px}
         .dl-btn{display:inline-flex;align-items:center;gap:6px;font:inherit;font-size:14px;font-weight:600;padding:9px 16px;border-radius:999px;
           border:1px solid rgb(var(--c-border));background:rgb(var(--c-surface));color:rgb(var(--c-text));cursor:pointer;text-decoration:none;transition:border-color .15s,transform .15s}
         .dl-btn:hover{border-color:rgb(var(--c-primary));transform:translateY(-1px)}
@@ -645,6 +726,7 @@ class Extension extends ServiceProvider
         .dl-row dd{margin:0;padding:12px 18px;font-size:14px;color:rgb(var(--c-text))}
         .dl-row a{color:rgb(var(--c-primary));text-decoration:none}
         .dl-m-title{font-size:26px;margin-bottom:20px}
+        .dl-topbar{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:18px;flex-wrap:wrap}
         .dl-panel{border:1px solid rgb(var(--c-border));border-radius:18px;background:rgb(var(--c-surface));padding:20px 22px}
         .dl-rows{margin-bottom:12px}
         .dl-grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}

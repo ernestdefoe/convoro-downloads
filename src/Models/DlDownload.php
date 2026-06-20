@@ -13,7 +13,22 @@ class DlDownload extends Model
     protected $casts = [
         'file_size' => 'integer',
         'download_count' => 'integer',
+        'screenshots' => 'array',
     ];
+
+    /** A short plain-text excerpt of the description. */
+    public function excerpt(int $len = 120): ?string
+    {
+        $t = trim(strip_tags((string) $this->description));
+
+        return $t === '' ? null : \Illuminate\Support\Str::limit($t, $len);
+    }
+
+    /** The card cover — the first screenshot, if any. */
+    public function cover(): ?string
+    {
+        return is_array($this->screenshots) && ! empty($this->screenshots) ? $this->screenshots[0] : null;
+    }
 
     public function category()
     {
