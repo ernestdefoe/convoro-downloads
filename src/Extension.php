@@ -250,7 +250,7 @@ class Extension extends ServiceProvider
             ? '<a class="dl-btn dl-ok" href="/downloads/manage">Manage downloads</a>' : '';
 
         $card = function (DlDownload $d) use ($e) {
-            $meta = $d->version ? 'v'.$e($d->version) : ($d->sizeLabel() ? $e($d->sizeLabel()) : '');
+            $meta = $d->version ? 'v'.$e(ltrim($d->version, 'vV')) : ($d->sizeLabel() ? $e($d->sizeLabel()) : '');
             $sub = trim(($meta ? $meta.' · ' : '').number_format($d->download_count).' downloads', ' ·');
 
             return '<a class="dl-card" href="/downloads/'.$e($d->slug).'">'
